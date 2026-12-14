@@ -1,0 +1,9 @@
+[gd_resource type="Resource" script_class="LevelData" format=3 uid="uid://cc8gv002nub1v"]
+
+[ext_resource type="Script" uid="uid://dhwrqf5evoq7k" path="res://scripts/level_data.gd" id="1_hndnq"]
+
+[resource]
+script = ExtResource("1_hndnq")
+task_text = "Проведите график к цели"
+walls = Array[PackedVector2Array]([PackedVector2Array(-100, 2, 5, 2, 5, 4, -100, 4), PackedVector2Array(6, 2, 100, 2, 100, 4, 6, 4)])
+metadata/_custom_type_script = "uid://dhwrqf5evoq7k"
