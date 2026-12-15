@@ -9,6 +9,14 @@ extends Control
 
 @export var line_width: float = 2.0
 
+## Шаг выборки графика в пикселях экрана.
+const SAMPLE_STEP_PX := 2.0
+## Вертикальный скачок (в пикселях), который считаем разрывом функции.
+const MAX_SEGMENT_JUMP_PX := 10000.0
+## Пределы масштабирования, чтобы сетка не разрасталась до бесконечности.
+const MIN_ZOOM := 0.2
+const MAX_ZOOM := 10.0
+
 @onready var maze_renderer: Node2D = $MazeRenderer
 @onready var graph_container: Node2D = $GraphContainer
 
@@ -17,15 +25,23 @@ var pan_offset: Vector2 = Vector2.ZERO
 
 var formulas: Dictionary = {} # { id: String }
 var expressions: Dictionary = {} # { id: Expression }
-var active_lines: Dictionary = {} # { id: Line2D }
+var active_lines: Dictionary = {} # { id: Array[Line2D] }
 var active_params: Dictionary = {} # { "k": 1.0 }
-var param_sliders: Dictionary = {} # { "k": HScrollBar }
+var colors: Dictionary = {} # { id: Color }
+var errors: Dictionary = {} # { id: String }
+# Кэш полилиний в математических координатах: пересчёт при zoom/pan не нужен.
+var math_polylines: Dictionary = {} # { id: Array[PackedVector2Array] }
+# Диапазон X, для которого посчитаны math_polylines.
+var _has_cached_range: bool = false
+var _cached_x_range: Vector2 = Vector2.ZERO
 
 # Сигналы для Status'а уровня
 signal collision_detected(is_colliding: bool)
 signal target_reached(is_reached: bool)
 
 signal params_changed(new_params: Dictionary)
+## Ошибка в формуле; пустое сообщение означает, что ошибки больше нет.
+signal formula_error(id: String, message: String)
 
 func _ready() -> void:
 	resized.connect(_refresh)
@@ -34,146 +50,357 @@ func _refresh() -> void:
 	queue_redraw()
 	if maze_renderer:
 		maze_renderer.queue_redraw()
+	# При изменении размера/масштаба/сдвига меняется только проекция:
+	# математические полилинии берём из кэша и не вычисляем Expression заново.
 	if not expressions.is_empty():
-		_update_all_graphs()
+		var current_x_range := _visible_x_range()
+		if _has_cached_range \
+				and current_x_range.x >= _cached_x_range.x - 0.001 \
+				and current_x_range.y <= _cached_x_range.y + 0.001:
+			_reproject_all()
+		else:
+			_update_all_graphs()
 
 func set_level_data(data: LevelData) -> void:
-	for line in active_lines.values(): line.queue_free()
+	for lines in active_lines.values():
+		for line in lines:
+			line.queue_free()
 	active_lines.clear()
+	colors.clear()
+	errors.clear()
 	formulas.clear()
 	expressions.clear()
 	active_params.clear()
-	
+	math_polylines.clear()
+	_has_cached_range = false
+
 	maze_renderer.walls = data.walls
 	maze_renderer.target_zone = data.target_zone
 	maze_renderer.queue_redraw()
+	params_changed.emit(active_params)
 	_refresh()
 
-## Извлекает все буквенные переменные из формулы (кроме "x" и "y").
+## Извлекает все буквенные переменные из формулы (кроме "x").
 ## [br] "y" запрещён.
-## [br] formula: String -- сама функция.
-## [br] Возвращает массив уникальных переменных.
-func _extract_params(formula: String) -> Array[String]:
+## [br] Возвращает {"params": Array[String], "error": String}.
+func _extract_params(formula: String) -> Dictionary:
 	var found: Array[String] = []
-	# Регулярка
 	var regex := RegEx.new()
 	regex.compile("\\b[a-zA-Z]\\b")
-	
+
 	var builtins := ["x"]
 	var not_allowed := ["y"]
-	
+
 	for result in regex.search_all(formula):
-		var token = result.get_string()
+		var token := result.get_string()
 		if token in not_allowed:
-			found.append("err")
-			break
+			return {"params": found, "error": "Переменная 'y' недопустима: функция должна иметь вид y = f(x)."}
 		if token in builtins or token in found:
 			continue
-		if token.is_valid_float() or token.is_valid_int():
-			continue
 		found.append(token)
-	return found
+	return {"params": found, "error": ""}
+
+## Пересобирает список параметров по всем формулам, сохраняя значения.
+## [br] Возвращает true, если набор параметров изменился.
+func _rebuild_params() -> bool:
+	var names: Array[String] = []
+	for id in formulas:
+		var result := _extract_params(formulas[id])
+		if result["error"] != "":
+			continue
+		for p in result["params"]:
+			if not names.has(p):
+				names.append(p)
+
+	var changed := names.size() != active_params.size()
+	if not changed:
+		for p in names:
+			if not active_params.has(p):
+				changed = true
+				break
+
+	var new_params := {}
+	for p in names:
+		new_params[p] = active_params.get(p, 1.0)
+	active_params = new_params
+	return changed
+
+func _param_names() -> Array:
+	var names: Array = ["x"]
+	names.append_array(active_params.keys())
+	return names
+
+func _report_error(id: String, message: String) -> void:
+	if errors.get(id, "") == message:
+		return
+	if message.is_empty():
+		errors.erase(id)
+	else:
+		errors[id] = message
+	formula_error.emit(id, message)
+
+## Выполняет выражение без вывода красных сообщений движка в консоль.
+## [br] Ошибка всё равно доступна через has_execute_failed()/get_error_text().
+func _execute_silent(expr: Expression, args: Array) -> Variant:
+	var previous := Engine.print_error_messages
+	Engine.print_error_messages = false
+	var value: Variant = expr.execute(args)
+	Engine.print_error_messages = previous
+	return value
+
+## Проверяет, что выражение можно вычислить и оно даёт число.
+## [br] Возвращает текст ошибки или пустую строку.
+func _validate_expression(expr: Expression) -> String:
+	var args: Array = [0.0]
+	for p in active_params.values():
+		args.append(p)
+
+	var first_error := ""
+	var has_numeric := false
+	for probe_x in [0.0, 1.0, -1.0]:
+		args[0] = probe_x
+		var value: Variant = _execute_silent(expr, args)
+		if expr.has_execute_failed():
+			if first_error.is_empty():
+				first_error = expr.get_error_text()
+			continue
+		if value is float or value is int:
+			has_numeric = true
+		else:
+			return "Формула должна задавать число."
+
+	if has_numeric:
+		return ""
+	if not first_error.is_empty():
+		return first_error
+	return "Expression must return a number."
 
 func add_function(id: String, formula: String, color: Color) -> void:
+	formula = formula.strip_edges()
+	if formula.is_empty():
+		_clear_function(id)
+		_update_all_graphs()
+		return
+
 	formulas[id] = formula
-	
-	var found_params = _extract_params(formula)
-	var new_params_added := false
-	for p in found_params:
-		if p == "err":
-			print("err in add_function()")
-			return
-		if not active_params.has(p):
-			active_params[p] = 1.0
-			new_params_added = true
-	
-	if new_params_added:
+	colors[id] = color
+
+	var result := _extract_params(formula)
+	if result["error"] != "":
+		_fail_expression(id, result["error"])
+		if _rebuild_params():
+			_reparse_all()
+			params_changed.emit(active_params)
+		_update_all_graphs()
+		return
+
+	if _rebuild_params():
 		_reparse_all()
-		emit_signal("params_changed", active_params)
+		params_changed.emit(active_params)
 	else:
-		_reparse_one(id)
-	
-	if not active_lines.has(id):
-		var line := Line2D.new()
-		line.width = line_width
-		graph_container.add_child(line)
-		active_lines[id] = line
-	
-	active_lines[id].default_color = color
+		_reparse(id)
+
+	for line in active_lines.get(id, []):
+		line.default_color = color
 	_update_all_graphs()
 
-## Обновляет параметры для всех выражений.
+## Убирает функцию (пустая формула).
+func _clear_function(id: String) -> void:
+	formulas.erase(id)
+	expressions.erase(id)
+	math_polylines.erase(id)
+	_set_polylines(id, [])
+	_report_error(id, "")
+	if _rebuild_params():
+		_reparse_all()
+		params_changed.emit(active_params)
+	_update_all_graphs()
+
+## Создаёт/обновляет Line2D-сегменты для функции.
+func _set_polylines(id: String, polylines: Array) -> void:
+	var lines: Array = active_lines.get(id, [])
+	while lines.size() < polylines.size():
+		var line := Line2D.new()
+		line.width = line_width
+		line.default_color = colors.get(id, Color.WHITE)
+		graph_container.add_child(line)
+		lines.append(line)
+	active_lines[id] = lines
+
+	for i in lines.size():
+		var line: Line2D = lines[i]
+		if i < polylines.size():
+			line.points = polylines[i]
+			line.visible = true
+		else:
+			line.points = PackedVector2Array()
+			line.visible = false
+
+## Убирает выражение и его график, запоминая ошибку.
+func _fail_expression(id: String, message: String) -> void:
+	expressions.erase(id)
+	math_polylines.erase(id)
+	_set_polylines(id, [])
+	_report_error(id, message)
+
+## Перепарсивает одно выражение; при ошибке убирает старый график.
+func _reparse(id: String) -> bool:
+	if not formulas.has(id):
+		expressions.erase(id)
+		return false
+
+	var extraction := _extract_params(formulas[id])
+	if extraction["error"] != "":
+		_fail_expression(id, extraction["error"])
+		return false
+
+	var expr := Expression.new()
+	if expr.parse(formulas[id], _param_names()) != OK:
+		_fail_expression(id, expr.get_error_text())
+		return false
+
+	var validation_error := _validate_expression(expr)
+	if not validation_error.is_empty():
+		_fail_expression(id, validation_error)
+		return false
+
+	expressions[id] = expr
+	_report_error(id, "")
+	return true
+
+## Перепарсивает все выражения.
 ## [br] Нужно, так как имеет значение порядок параметров.
 func _reparse_all() -> void:
-	var param_names: Array = ["x"]
-	param_names.append_array(active_params.keys())
-	for id in formulas:
-		var expr := Expression.new()
-		if expr.parse(formulas[id], param_names) == OK:
-			expressions[id] = expr
-		else:
-			print("Ошибка в ", formulas[id], ": ", expr.get_error_text())
-
-## Обновляет параметры для одного конкретного выражения.
-func _reparse_one(id: String) -> void:
-	var param_names: Array = ["x"]
-	param_names.append_array(active_params.keys())
-	var expr := Expression.new()
-	if expr.parse(formulas[id], param_names) == OK:
-		expressions[id] = expr
+	for id in formulas.keys():
+		_reparse(id)
 
 func remove_function(id: String) -> void:
 	if active_lines.has(id):
-		active_lines[id].queue_free()
+		for line in active_lines[id]:
+			line.queue_free()
 		active_lines.erase(id)
-	if expressions.has(id):
-		expressions.erase(id)
-	if formulas.has(id):
-		formulas.erase(id)
+	colors.erase(id)
+	expressions.erase(id)
+	formulas.erase(id)
+	errors.erase(id)
+	math_polylines.erase(id)
+	if _rebuild_params():
+		_reparse_all()
+		params_changed.emit(active_params)
 	_update_all_graphs()
 
 func update_parameter(param_name: String, value: float) -> void:
 	active_params[param_name] = value
 	_update_all_graphs()
 
+## Перепроецирует закэшированные математические полилинии в экранные.
+func _reproject_all() -> void:
+	for id in expressions:
+		if not math_polylines.has(id):
+			continue
+		var screen_lines: Array = []
+		for poly in math_polylines[id]:
+			var screen_poly := PackedVector2Array()
+			for p in poly:
+				screen_poly.append(math_to_screen(p))
+			screen_lines.append(screen_poly)
+		_set_polylines(id, screen_lines)
+
 func _update_all_graphs() -> void:
 	var is_colliding := false
 	var is_reached := false
-	
+	_cached_x_range = _visible_x_range()
+	_has_cached_range = true
+
 	for id in expressions:
-		var expr = expressions[id]
-		var line = active_lines[id]
-		var pts := PackedVector2Array()
-		
-		# Проходим по экрану слева направо
-		for sx in range(0, int(size.x), 2): # Шаг 2 пикселя для оптимизации
-			var mx := screen_to_math(Vector2(sx, 0)).x
-			
-			var args = [mx]
-			for p in active_params.values():
-				args.append(p)
-			
-			var my = expr.execute(args)
+		var expr: Expression = expressions[id]
+		var polylines: Array = []
+		var current := PackedVector2Array()
+		var last_math := Vector2.ZERO
+		var last_screen := Vector2.ZERO
+		var has_last := false
+		var execute_error := ""
+
+		var args: Array = [0.0]
+		for p in active_params.values():
+			args.append(p)
+
+		var sx := 0.0
+		while sx <= size.x:
+			var mx := screen_to_math(Vector2(sx, 0.0)).x
+			args[0] = mx
+
+			var value: Variant = _execute_silent(expr, args)
+			var my := NAN
 			if expr.has_execute_failed():
-				print("Ошибка в ", formulas[id], ": ", expr.get_error_text())
-				break
-			
-			var screen_pos = math_to_screen(Vector2(mx, my))
-			pts.append(screen_pos)
-			
-			# --- ПРОВЕРКА КОЛЛИЗИЙ (Математическая) ---
-			# Проверка, не попала ли точка в стену
-			if _check_point_in_walls(Vector2(mx, my)):
-				is_colliding = true
-			
-			# Проверка достижения цели
-			if _check_point_in_target(Vector2(mx, my)):
-				is_reached = true
-			
-		line.points = pts
-		
+				if execute_error.is_empty():
+					execute_error = expr.get_error_text()
+			elif value is float or value is int:
+				my = float(value)
+
+			if is_finite(my):
+				var math_pos := Vector2(mx, my)
+				var screen_pos := math_to_screen(math_pos)
+
+				var is_gap := false
+				if has_last:
+					is_gap = absf(screen_pos.y - last_screen.y) > MAX_SEGMENT_JUMP_PX
+
+				if is_gap:
+					if current.size() >= 2:
+						polylines.append(current)
+					current = PackedVector2Array()
+				elif has_last:
+					# --- ПРОВЕРКА КОЛЛИЗИЙ (Математическая) ---
+					if _check_segment_in_walls(last_math, math_pos):
+						is_colliding = true
+					if _check_segment_in_target(last_math, math_pos):
+						is_reached = true
+
+				current.append(math_pos)
+				last_math = math_pos
+				last_screen = screen_pos
+				has_last = true
+
+				if _check_point_in_walls(math_pos):
+					is_colliding = true
+				if _check_point_in_target(math_pos):
+					is_reached = true
+			else:
+				# Точка не определена (разрыв области определения) — начинаем новый сегмент.
+				if current.size() >= 2:
+					polylines.append(current)
+				current = PackedVector2Array()
+				has_last = false
+
+			sx += SAMPLE_STEP_PX
+
+		if current.size() >= 2:
+			polylines.append(current)
+		math_polylines[id] = polylines
+
+		var screen_lines: Array = []
+		for poly in polylines:
+			var screen_poly := PackedVector2Array()
+			for p in poly:
+				screen_poly.append(math_to_screen(p))
+			screen_lines.append(screen_poly)
+		_set_polylines(id, screen_lines)
+
+		if polylines.is_empty() and not execute_error.is_empty():
+			_report_error(id, execute_error)
+		else:
+			_report_error(id, "")
+
 	emit_signal("collision_detected", is_colliding)
 	emit_signal("target_reached", is_reached)
+
+## Возвращает диапазон математических X, видимых на плоскости.
+func _visible_x_range() -> Vector2:
+	return Vector2(
+		screen_to_math(Vector2(0.0, 0.0)).x,
+		screen_to_math(Vector2(size.x, 0.0)).x
+	)
 
 ## Проверка: находится ли математическая точка внутри любого из полигонов стен
 func _check_point_in_walls(math_point: Vector2) -> bool:
@@ -182,8 +409,37 @@ func _check_point_in_walls(math_point: Vector2) -> bool:
 			return true
 	return false
 
+## Проверка: пересекает ли отрезок (a, b) хоть одно ребро стен
+func _check_segment_in_walls(a: Vector2, b: Vector2) -> bool:
+	for wall in maze_renderer.walls:
+		var n: int = wall.size()
+		for i in n:
+			var c: Vector2 = wall[i]
+			var d: Vector2 = wall[(i + 1) % n]
+			if Geometry2D.segment_intersects_segment(a, b, c, d) != null:
+				return true
+	return false
+
 func _check_point_in_target(math_point: Vector2) -> bool:
 	return maze_renderer.target_zone.has_point(math_point)
+
+## Проверка: пересекает ли отрезок (a, b) прямоугольник цели
+func _check_segment_in_target(a: Vector2, b: Vector2) -> bool:
+	var rect: Rect2 = maze_renderer.target_zone
+	if rect.size == Vector2.ZERO:
+		return false
+	if rect.has_point(a) or rect.has_point(b):
+		return true
+	var corners: Array[Vector2] = [
+		rect.position,
+		Vector2(rect.end.x, rect.position.y),
+		rect.end,
+		Vector2(rect.position.x, rect.end.y),
+	]
+	for i in 4:
+		if Geometry2D.segment_intersects_segment(a, b, corners[i], corners[(i + 1) % 4]) != null:
+			return true
+	return false
 
 func screen_to_math(px: Vector2) -> Vector2:
 	var center := size / 2.0 + pan_offset
@@ -213,7 +469,9 @@ func _gui_input(event: InputEvent) -> void:
 
 func _zoom_at(cursor: Vector2, factor: float) -> void:
 	var old_zoom := zoom_factor
-	zoom_factor *= factor
+	zoom_factor = clampf(zoom_factor * factor, MIN_ZOOM, MAX_ZOOM)
+	if is_equal_approx(zoom_factor, old_zoom):
+		return
 	var k := zoom_factor / old_zoom
 	var center_old := size / 2.0 + pan_offset
 	pan_offset += (1.0 - k) * (cursor - center_old)
@@ -221,7 +479,7 @@ func _zoom_at(cursor: Vector2, factor: float) -> void:
 
 func _draw() -> void:
 	var center := size / 2.0
-	
+
 	_draw_grid(center)
 	_draw_axes(center)
 	if show_labels:
@@ -230,14 +488,14 @@ func _draw() -> void:
 func _draw_grid(_center: Vector2) -> void:
 	var step := grid_step * zoom_factor
 	var origin := math_to_screen(Vector2.ZERO) # экранная позиция (0,0) в мат. координатах
-	
+
 	# Вертикальные линии
 	var x := origin.x
 	while x > 0: x -= step
 	while x < size.x:
 		draw_line(Vector2(x, 0), Vector2(x, size.y), grid_color, 1.0)
 		x += step
-	
+
 	# Горизонтальные линии
 	var y := origin.y
 	while y > 0: y -= step
@@ -250,5 +508,33 @@ func _draw_axes(_center: Vector2) -> void:
 	draw_line(Vector2(0, origin.y), Vector2(size.x, origin.y), axis_color, 2.0)
 	draw_line(Vector2(origin.x, 0), Vector2(origin.x, size.y), axis_color, 2.0)
 
-func _draw_labels(center: Vector2) -> void:
-	pass
+func _draw_labels(_center: Vector2) -> void:
+	var font := get_theme_default_font()
+	if font == null:
+		return
+
+	var step := grid_step * zoom_factor
+	if step < 8.0:
+		return
+
+	var font_size := 12
+	var every := maxi(1, int(ceil(40.0 / step)))
+	var origin := math_to_screen(Vector2.ZERO)
+
+	var x_min := int(ceil(screen_to_math(Vector2(0.0, 0.0)).x))
+	var x_max := int(floor(screen_to_math(Vector2(size.x, 0.0)).x))
+	for n in range(x_min, x_max + 1):
+		if n == 0 or n % every != 0:
+			continue
+		var pos := math_to_screen(Vector2(n, 0.0))
+		var label_pos := Vector2(pos.x - 20.0, clampf(origin.y + 18.0, 14.0, size.y - 4.0))
+		draw_string(font, label_pos, str(n), HORIZONTAL_ALIGNMENT_CENTER, 40.0, font_size, label_color)
+
+	var y_min := int(ceil(screen_to_math(Vector2(0.0, size.y)).y))
+	var y_max := int(floor(screen_to_math(Vector2(0.0, 0.0)).y))
+	for n in range(y_min, y_max + 1):
+		if n == 0 or n % every != 0:
+			continue
+		var pos := math_to_screen(Vector2(0.0, n))
+		var label_pos := Vector2(clampf(origin.x - 44.0, 4.0, size.x - 44.0), pos.y + 4.0)
+		draw_string(font, label_pos, str(n), HORIZONTAL_ALIGNMENT_RIGHT, 40.0, font_size, label_color)

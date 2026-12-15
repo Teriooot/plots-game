@@ -16,13 +16,14 @@ func _ready() -> void:
 	current_level = GameManager.current_level
 	if current_level == null:
 		current_level = load("res://resources/levels/level_1.tres")
-	
+
 	plane.collision_detected.connect(_on_collision)
 	plane.target_reached.connect(_on_target_reached)
 	plane.params_changed.connect(_on_params_changed)
-	
+	plane.formula_error.connect(_on_formula_error)
+
 	add_function_button.pressed.connect(_add_function_row)
-	
+
 	_load_level(current_level)
 
 ## Загружает ресурсы уровня из LevelData
@@ -30,12 +31,12 @@ func _load_level(data: LevelData) -> void:
 	task_panel.text = data.task_text
 	status_label.text = data.level_name
 	plane.set_level_data(data)
-	
+
 	# Очищает UI
-	for row in rows: row.queue_free()
+	_clear_children(function_list)
 	rows.clear()
-	for child in parameters_panel.get_children(): child.queue_free()
-	
+	_clear_children(parameters_panel)
+
 	# Добавляет одну пустую строку для начала
 	_add_function_row()
 
@@ -45,6 +46,12 @@ func _add_function_row() -> void:
 	rows.append(row)
 	row.formula_changed.connect(_on_row_formula_changed)
 	row.delete_requested.connect(_on_row_delete)
+	row.call_deferred("focus_formula")
+
+func _clear_children(container: Node) -> void:
+	for child in container.get_children():
+		container.remove_child(child)
+		child.queue_free()
 
 func _on_row_formula_changed(row: FunctionRow, formula: String, color: Color) -> void:
 	var id = str(row.get_instance_id())
@@ -56,33 +63,48 @@ func _on_row_delete(row: FunctionRow) -> void:
 	rows.erase(row)
 	row.queue_free()
 
+func _on_formula_error(id: String, message: String) -> void:
+	var row := _find_row(id)
+	if row == null:
+		return
+	row.set_error(message)
+
+func _find_row(id: String) -> FunctionRow:
+	for row in rows:
+		if is_instance_valid(row) and str(row.get_instance_id()) == id:
+			return row
+	return null
+
 func _on_params_changed(params: Dictionary) -> void:
-	# Пересобираем UI ползунков
-	for child in parameters_panel.get_children(): child.queue_free()
-	
+	# Пересобирает UI ползунков
+	_clear_children(parameters_panel)
+
+	var param_min: float = current_level.param_range.x
+	var param_max: float = current_level.param_range.y
+
 	for param_name in params:
 		var hbox = HBoxContainer.new()
-		
+
 		var label = Label.new()
 		label.text = param_name
 		label.custom_minimum_size.x = 30
-		
-		var slider = HScrollBar.new()
-		slider.min_value = -10.0
-		slider.max_value = 10.0
+
+		var slider = HSlider.new()
+		slider.min_value = param_min
+		slider.max_value = param_max
 		slider.step = 0.01
 		slider.value = params[param_name]
 		slider.custom_minimum_size.x = 200
-		
+
 		var value_label = Label.new()
 		value_label.text = "%.2f" % params[param_name]
 		value_label.custom_minimum_size.x = 60
-		
+
 		slider.value_changed.connect(func(v):
 			value_label.text = "%.2f" % v
 			plane.update_parameter(param_name, v)
 		)
-		
+
 		hbox.add_child(label)
 		hbox.add_child(slider)
 		hbox.add_child(value_label)

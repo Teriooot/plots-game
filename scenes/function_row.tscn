@@ -2,16 +2,19 @@
 
 [ext_resource type="Script" uid="uid://56uxdjqtrya0" path="res://scripts/function_row.gd" id="1_yssty"]
 
-[node name="FunctionRow" type="HBoxContainer" unique_id=1266084894]
+[node name="FunctionRow" type="VBoxContainer" unique_id=1266084894]
 offset_right = 40.0
 offset_bottom = 40.0
 script = ExtResource("1_yssty")
 
-[node name="ColorPickerButton" type="ColorPickerButton" parent="." unique_id=622964879]
+[node name="Row" type="HBoxContainer" parent="." unique_id=1266084895]
+layout_mode = 2
+
+[node name="ColorPickerButton" type="ColorPickerButton" parent="Row" unique_id=622964879]
 custom_minimum_size = Vector2(40, 0)
 layout_mode = 2
 
-[node name="FormulaInput" type="LineEdit" parent="." unique_id=894076035]
+[node name="FormulaInput" type="LineEdit" parent="Row" unique_id=894076035]
 layout_mode = 2
 size_flags_horizontal = 3
 placeholder_text = "Введите функцию"
@@ -19,6 +22,12 @@ max_length = 27
 emoji_menu_enabled = false
 clear_button_enabled = true
 
-[node name="DeleteButton" type="Button" parent="." unique_id=2027312421]
+[node name="DeleteButton" type="Button" parent="Row" unique_id=2027312421]
 layout_mode = 2
-text = "Удалить ввод"
+text = "Удалить"
+
+[node name="ErrorLabel" type="Label" parent="." unique_id=2027312422]
+visible = false
+modulate = Color(1, 0.4, 0.4, 1)
+layout_mode = 2
+autowrap_mode = 3
