@@ -23,6 +23,18 @@ func _ready() -> void:
 
 	set_error("")
 
+## Настраивает строку: начальные формулу и цвет, а также режим редактирования.
+func configure(formula: String, color: Color, editable: bool = true) -> void:
+	formula_input.text = formula
+	color_picker_button.color = color
+	_last_formula = formula
+	_last_color = color
+
+	formula_input.editable = editable
+	formula_input.clear_button_enabled = editable
+	color_picker_button.disabled = not editable
+	delete_button.visible = editable
+
 ## Посылает сигнал, если формула или цвет действительно изменились.
 ## [br] Защищает от двойной отправки при Enter + потере фокуса.
 func _emit_if_changed() -> void:

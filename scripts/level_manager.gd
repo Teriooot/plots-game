@@ -31,22 +31,35 @@ func _load_level(data: LevelData) -> void:
 	task_panel.text = data.task_text
 	status_label.text = data.level_name
 	plane.set_level_data(data)
+	add_function_button.visible = not data.functions_fixed
 
 	# Очищает UI
 	_clear_children(function_list)
 	rows.clear()
 	_clear_children(parameters_panel)
 
-	# Добавляет одну пустую строку для начала
-	_add_function_row()
+	if data.functions_fixed:
+		for function_data in data.fixed_functions:
+			_add_function_row_with(function_data.formula, function_data.color, false)
+	else:
+		# Добавляет одну пустую строку для начала
+		_add_function_row()
 
 func _add_function_row() -> void:
+	_add_function_row_with("", Color.WHITE, true)
+
+func _add_function_row_with(formula: String, color: Color, editable: bool) -> FunctionRow:
 	var row = FUNCTION_ROW_SCENE.instantiate()
 	function_list.add_child(row)
 	rows.append(row)
+	row.configure(formula, color, editable)
 	row.formula_changed.connect(_on_row_formula_changed)
 	row.delete_requested.connect(_on_row_delete)
-	row.call_deferred("focus_formula")
+	if not formula.strip_edges().is_empty():
+		plane.add_function(str(row.get_instance_id()), formula, color)
+	if editable:
+		row.call_deferred("focus_formula")
+	return row
 
 func _clear_children(container: Node) -> void:
 	for child in container.get_children():

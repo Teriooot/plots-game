@@ -1,0 +1,23 @@
+[gd_resource type="Resource" script_class="LevelData" format=3 uid="uid://bmxilb78u4i0"]
+
+[ext_resource type="Script" uid="uid://beijyxkdoyjnv" path="res://scripts/function_data.gd" id="1_onuep"]
+[ext_resource type="Script" uid="uid://dhwrqf5evoq7k" path="res://scripts/level_data.gd" id="2_mnyl5"]
+
+[sub_resource type="Resource" id="Resource_sygx3"]
+script = ExtResource("1_onuep")
+formula = "k*x+b"
+color = Color(1, 0.4117647, 1, 1)
+metadata/_custom_type_script = "uid://beijyxkdoyjnv"
+
+[sub_resource type="Resource" id="Resource_onuep"]
+script = ExtResource("1_onuep")
+formula = "x*(x-a)*x"
+metadata/_custom_type_script = "uid://beijyxkdoyjnv"
+
+[resource]
+script = ExtResource("2_mnyl5")
+level_name = "Уровень 3"
+task_text = "Проверка работы фиксированных функций"
+functions_fixed = true
+fixed_functions = Array[ExtResource("1_onuep")]([SubResource("Resource_sygx3"), SubResource("Resource_onuep")])
+metadata/_custom_type_script = "uid://dhwrqf5evoq7k"

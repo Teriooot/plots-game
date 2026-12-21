@@ -1,6 +1,6 @@
 extends Node
 
-var current_level: LevelData = load("res://resources/levels/level_1.tres")
+var current_level: LevelData = load("res://resources/levels/level_3.tres")
 var unlocked_levels: int = 1
 
 func start_level(path: String) -> void:
