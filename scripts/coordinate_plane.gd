@@ -29,13 +29,14 @@ var active_lines: Dictionary = {} # { id: Array[Line2D] }
 var active_params: Dictionary = {} # { "k": 1.0 }
 var colors: Dictionary = {} # { id: Color }
 var errors: Dictionary = {} # { id: String }
+var domains: Dictionary = {} # { id: Vector2 } — область определения по x
 # Кэш полилиний в математических координатах: пересчёт при zoom/pan не нужен.
 var math_polylines: Dictionary = {} # { id: Array[PackedVector2Array] }
 # Диапазон X, для которого посчитаны math_polylines.
 var _has_cached_range: bool = false
 var _cached_x_range: Vector2 = Vector2.ZERO
 
-# Сигналы для Status'а уровня
+## Сигналы для Status'а уровня.
 signal collision_detected(is_colliding: bool)
 signal target_reached(is_reached: bool)
 
@@ -68,6 +69,7 @@ func set_level_data(data: LevelData) -> void:
 	active_lines.clear()
 	colors.clear()
 	errors.clear()
+	domains.clear()
 	formulas.clear()
 	expressions.clear()
 	active_params.clear()
@@ -175,7 +177,11 @@ func _validate_expression(expr: Expression) -> String:
 		return first_error
 	return "Expression must return a number."
 
-func add_function(id: String, formula: String, color: Color) -> void:
+## Возвращает область определения функции по x (включительно).
+func _get_domain(id: String) -> Vector2:
+	return domains.get(id, FunctionData.DEFAULT_DOMAIN)
+
+func add_function(id: String, formula: String, color: Color, domain: Vector2 = FunctionData.DEFAULT_DOMAIN) -> void:
 	formula = formula.strip_edges()
 	if formula.is_empty():
 		_clear_function(id)
@@ -184,6 +190,7 @@ func add_function(id: String, formula: String, color: Color) -> void:
 
 	formulas[id] = formula
 	colors[id] = color
+	domains[id] = domain
 
 	var result := _extract_params(formula)
 	if result["error"] != "":
@@ -284,6 +291,7 @@ func remove_function(id: String) -> void:
 	formulas.erase(id)
 	errors.erase(id)
 	math_polylines.erase(id)
+	domains.erase(id)
 	if _rebuild_params():
 		_reparse_all()
 		params_changed.emit(active_params)
@@ -291,6 +299,29 @@ func remove_function(id: String) -> void:
 
 func update_parameter(param_name: String, value: float) -> void:
 	active_params[param_name] = value
+	_update_all_graphs()
+
+## Вычисляет значение функции id в точке x.
+## [br] Возвращает NAN, если функция не задана, не вычисляется или даёт не число.
+func evaluate_function_at(id: String, x: float) -> float:
+	if not expressions.has(id):
+		return NAN
+	var expr: Expression = expressions[id]
+	var args: Array = [x]
+	for p in active_params.values():
+		args.append(p)
+	var value: Variant = _execute_silent(expr, args)
+	if expr.has_execute_failed():
+		return NAN
+	if value is float or value is int:
+		return float(value)
+	return NAN
+
+## Меняет область определения функции и перестраивает только её график.
+func set_function_domain(id: String, domain: Vector2) -> void:
+	domains[id] = domain
+	if not formulas.has(id):
+		return
 	_update_all_graphs()
 
 ## Перепроецирует закэшированные математические полилинии в экранные.
@@ -325,55 +356,70 @@ func _update_all_graphs() -> void:
 		for p in active_params.values():
 			args.append(p)
 
-		var sx := 0.0
-		while sx <= size.x:
-			var mx := screen_to_math(Vector2(sx, 0.0)).x
-			args[0] = mx
+		var domain := _get_domain(id)
+		var visible_x_range := _visible_x_range()
+		var x_left := maxf(domain.x, visible_x_range.x)
+		var x_right := minf(domain.y, visible_x_range.y)
+		if x_left <= x_right:
+			var screen_left := math_to_screen(Vector2(x_left, 0.0)).x
+			var screen_right := math_to_screen(Vector2(x_right, 0.0)).x
+			var sx := screen_left
+			var finished := false
+			while not finished:
+				# Последняя выборка всегда приходится точно на правую границу,
+				# поэтому график доходит до края области определения.
+				var is_last_sample := sx >= screen_right - 0.0001
+				var mx := x_right if is_last_sample \
+						else clampf(screen_to_math(Vector2(sx, 0.0)).x, domain.x, domain.y)
+				args[0] = mx
 
-			var value: Variant = _execute_silent(expr, args)
-			var my := NAN
-			if expr.has_execute_failed():
-				if execute_error.is_empty():
-					execute_error = expr.get_error_text()
-			elif value is float or value is int:
-				my = float(value)
+				var value: Variant = _execute_silent(expr, args)
+				var my := NAN
+				if expr.has_execute_failed():
+					if execute_error.is_empty():
+						execute_error = expr.get_error_text()
+				elif value is float or value is int:
+					my = float(value)
 
-			if is_finite(my):
-				var math_pos := Vector2(mx, my)
-				var screen_pos := math_to_screen(math_pos)
+				if is_finite(my):
+					var math_pos := Vector2(mx, my)
+					var screen_pos := math_to_screen(math_pos)
 
-				var is_gap := false
-				if has_last:
-					is_gap = absf(screen_pos.y - last_screen.y) > MAX_SEGMENT_JUMP_PX
+					var is_gap := false
+					if has_last:
+						is_gap = absf(screen_pos.y - last_screen.y) > MAX_SEGMENT_JUMP_PX
 
-				if is_gap:
+					if is_gap:
+						if current.size() >= 2:
+							polylines.append(current)
+						current = PackedVector2Array()
+					elif has_last:
+						# --- ПРОВЕРКА КОЛЛИЗИЙ (Математическая) ---
+						if _check_segment_in_walls(last_math, math_pos):
+							is_colliding = true
+						if _check_segment_in_target(last_math, math_pos):
+							is_reached = true
+
+					current.append(math_pos)
+					last_math = math_pos
+					last_screen = screen_pos
+					has_last = true
+
+					if _check_point_in_walls(math_pos):
+						is_colliding = true
+					if _check_point_in_target(math_pos):
+						is_reached = true
+				else:
+					# Точка не определена (разрыв области определения) — новый сегмент.
 					if current.size() >= 2:
 						polylines.append(current)
 					current = PackedVector2Array()
-				elif has_last:
-					# --- ПРОВЕРКА КОЛЛИЗИЙ (Математическая) ---
-					if _check_segment_in_walls(last_math, math_pos):
-						is_colliding = true
-					if _check_segment_in_target(last_math, math_pos):
-						is_reached = true
+					has_last = false
 
-				current.append(math_pos)
-				last_math = math_pos
-				last_screen = screen_pos
-				has_last = true
-
-				if _check_point_in_walls(math_pos):
-					is_colliding = true
-				if _check_point_in_target(math_pos):
-					is_reached = true
-			else:
-				# Точка не определена (разрыв области определения) — начинаем новый сегмент.
-				if current.size() >= 2:
-					polylines.append(current)
-				current = PackedVector2Array()
-				has_last = false
-
-			sx += SAMPLE_STEP_PX
+				if is_last_sample:
+					finished = true
+				else:
+					sx = minf(sx + SAMPLE_STEP_PX, screen_right)
 
 		if current.size() >= 2:
 			polylines.append(current)
@@ -402,14 +448,14 @@ func _visible_x_range() -> Vector2:
 		screen_to_math(Vector2(size.x, 0.0)).x
 	)
 
-## Проверка: находится ли математическая точка внутри любого из полигонов стен
+## Проверка: находится ли математическая точка внутри любого из полигонов стен.
 func _check_point_in_walls(math_point: Vector2) -> bool:
 	for wall in maze_renderer.walls:
 		if Geometry2D.is_point_in_polygon(math_point, wall):
 			return true
 	return false
 
-## Проверка: пересекает ли отрезок (a, b) хоть одно ребро стен
+## Проверка: пересекает ли отрезок (a, b) хоть одно ребро стен.
 func _check_segment_in_walls(a: Vector2, b: Vector2) -> bool:
 	for wall in maze_renderer.walls:
 		var n: int = wall.size()

@@ -26,6 +26,39 @@ clear_button_enabled = true
 layout_mode = 2
 text = "Удалить"
 
+[node name="DomainRow" type="HBoxContainer" parent="." unique_id=2027312423]
+layout_mode = 2
+
+[node name="Prefix" type="Label" parent="DomainRow" unique_id=2027312424]
+layout_mode = 2
+text = "x ∈ ["
+
+[node name="DomainLeftInput" type="LineEdit" parent="DomainRow" unique_id=2027312425]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+placeholder_text = "-10"
+max_length = 12
+emoji_menu_enabled = false
+clear_button_enabled = true
+
+[node name="Separator" type="Label" parent="DomainRow" unique_id=2027312426]
+layout_mode = 2
+text = ";"
+
+[node name="DomainRightInput" type="LineEdit" parent="DomainRow" unique_id=2027312427]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+placeholder_text = "10"
+max_length = 12
+emoji_menu_enabled = false
+clear_button_enabled = true
+
+[node name="Suffix" type="Label" parent="DomainRow" unique_id=2027312428]
+layout_mode = 2
+text = "]"
+
 [node name="ErrorLabel" type="Label" parent="." unique_id=2027312422]
 visible = false
 modulate = Color(1, 0.4, 0.4, 1)
