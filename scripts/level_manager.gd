@@ -4,17 +4,13 @@ extends Node2D
 @onready var status_label: Label = $UI/ScrollContainer/VBoxContainer/Status
 @onready var gap_status_label: Label = $UI/ScrollContainer/VBoxContainer/GapStatus
 @onready var task_panel: Label = $UI/ScrollContainer/VBoxContainer/TaskPanel
-@onready var function_list: VBoxContainer = $UI/ScrollContainer/VBoxContainer/FunctionList
-@onready var parameters_panel: VBoxContainer = $UI/ScrollContainer/VBoxContainer/ParametersPanel
+@onready var sections_title: Label = $UI/ScrollContainer/VBoxContainer/SectionsTitle
+@onready var function_tabs: TabContainer = $UI/ScrollContainer/VBoxContainer/FunctionTabContainer
 @onready var add_function_button: Button = $UI/ScrollContainer/VBoxContainer/AddFunctionButton
 
 const FUNCTION_ROW_SCENE = preload("res://scenes/function_row.tscn")
 ## Ширина участка новой функции в режиме цепочки по умолчанию.
 const CHAIN_DEFAULT_STEP := 5.0
-## Точность значения параметра SpinBox. Нужна ненулевая величина:
-## при step = 0 Godot выводит сырое значение float (0.2799999999999994),
-## а с этим шагом значение округляется и красиво отображается.
-const PARAM_VALUE_STEP := 1e-9
 
 var current_level: LevelData
 var rows: Array[FunctionRow] = []
@@ -43,10 +39,10 @@ func _load_level(data: LevelData) -> void:
 	plane.set_level_data(data)
 	add_function_button.visible = not data.functions_fixed
 
-	# Очищает UI
-	_clear_children(function_list)
+	# Очищает UI: каждая вкладка TabContainer — отдельный участок функции.
+	_clear_tabs()
 	rows.clear()
-	_clear_children(parameters_panel)
+	plane.active_params.clear()
 	gap_status_label.visible = _chain_mode
 	gap_status_label.text = ""
 
@@ -69,6 +65,8 @@ func _load_level(data: LevelData) -> void:
 
 	if _chain_mode:
 		_sync_chain_domains()
+	if function_tabs.get_tab_count() > 0:
+		function_tabs.current_tab = 0
 	_update_gap_status()
 
 func _add_function_row() -> void:
@@ -83,23 +81,31 @@ func _add_function_row() -> void:
 	_update_gap_status()
 
 func _add_function_row_with(formula: String, color: Color, editable: bool, domain: Vector2 = FunctionData.DEFAULT_DOMAIN, chain_mode: bool = false) -> FunctionRow:
-	var row = FUNCTION_ROW_SCENE.instantiate()
-	function_list.add_child(row)
+	var row: FunctionRow = FUNCTION_ROW_SCENE.instantiate()
+	function_tabs.add_child(row)
 	rows.append(row)
 	row.configure(formula, color, editable, domain, chain_mode)
 	row.formula_changed.connect(_on_row_formula_changed)
 	row.delete_requested.connect(_on_row_delete)
 	row.domain_changed.connect(_on_row_domain_changed)
+	row.parameter_changed.connect(_on_row_parameter_changed)
 	if not formula.strip_edges().is_empty():
 		plane.add_function(str(row.get_instance_id()), formula, color, domain)
+	_update_tab_titles()
 	if editable:
 		row.call_deferred("focus_formula")
 	return row
 
-func _clear_children(container: Node) -> void:
-	for child in container.get_children():
-		container.remove_child(child)
+func _clear_tabs() -> void:
+	for child in function_tabs.get_children():
+		function_tabs.remove_child(child)
 		child.queue_free()
+
+## Вкладки называются по порядку: 1, 2, 3, ...
+func _update_tab_titles() -> void:
+	for i in rows.size():
+		if is_instance_valid(rows[i]):
+			function_tabs.set_tab_title(i, str(i + 1))
 
 func _on_row_formula_changed(row: FunctionRow, formula: String, color: Color) -> void:
 	var id = str(row.get_instance_id())
@@ -113,11 +119,19 @@ func _on_row_domain_changed(row: FunctionRow, domain: Vector2) -> void:
 		_sync_chain_domains()
 	_update_gap_status()
 
+func _on_row_parameter_changed(row: FunctionRow, param_name: String, value: float) -> void:
+	plane.update_parameter(str(row.get_instance_id()), param_name, value)
+	_update_gap_status()
+
 func _on_row_delete(row: FunctionRow) -> void:
 	var id = str(row.get_instance_id())
 	plane.remove_function(id)
+	var index := rows.find(row)
 	rows.erase(row)
+	if index >= 0 and index < function_tabs.get_tab_count() and function_tabs.get_tab_control(index) == row:
+		function_tabs.remove_child(row)
 	row.queue_free()
+	_update_tab_titles()
 	if _chain_mode:
 		_sync_chain_domains()
 	_update_gap_status()
@@ -143,7 +157,7 @@ func _sync_chain_domains() -> void:
 		left = right
 
 ## Обновляет статус под статусом уровня: есть ли разрыв между соседними функциями.
-## [br] Порядок функций — сверху вниз в списке (массив rows), а не порядок в словаре.
+## [br] Порядок функций — порядок участков (вкладок слева направо), массив rows.
 func _update_gap_status() -> void:
 	if not _chain_mode:
 		gap_status_label.visible = false
@@ -158,6 +172,8 @@ func _update_gap_status() -> void:
 
 	var gap_lines: PackedStringArray = []
 	var unknown_lines: PackedStringArray = []
+	var tolerance: float = maxf(current_level.gap_tolerance, 0.0)
+	var within_tolerance := false
 	for i in range(rows.size() - 1):
 		var first_row: FunctionRow = rows[i]
 		var second_row: FunctionRow = rows[i + 1]
@@ -175,13 +191,24 @@ func _update_gap_status() -> void:
 		if not is_finite(first_value) or not is_finite(second_value):
 			unknown_lines.append("Невозможно проверить разрыв между функциями %d и %d (x = %s)." % [i + 1, i + 2, format_number(boundary)])
 			continue
-		if not is_equal_approx(first_value, second_value):
+		var difference := absf(first_value - second_value)
+		var gap_ok := false
+		if tolerance > 0.0:
+			gap_ok = difference <= tolerance
+		else:
+			gap_ok = is_equal_approx(first_value, second_value)
+		if not gap_ok:
 			gap_lines.append("Разрыв между функциями %d и %d (x = %s): f₁ = %s, f₂ = %s." % [
 				i + 1, i + 2, format_number(boundary), format_number(first_value), format_number(second_value)
 			])
+		elif not is_equal_approx(first_value, second_value):
+			within_tolerance = true
 
 	if gap_lines.is_empty() and unknown_lines.is_empty():
-		gap_status_label.text = "Разрывов нет."
+		if within_tolerance and tolerance > 0.0:
+			gap_status_label.text = "Разрыв в пределах допуска (%s)." % String.num(tolerance, 6)
+		else:
+			gap_status_label.text = "Разрывов нет."
 		gap_status_label.modulate = Color.GREEN
 	else:
 		var all_lines := gap_lines
@@ -208,56 +235,12 @@ func _find_row(id: String) -> FunctionRow:
 			return row
 	return null
 
-func _on_params_changed(params: Dictionary) -> void:
-	# Пересобирает UI ползунков
-	_clear_children(parameters_panel)
-
-	var param_min: float = current_level.param_range.x
-	var param_max: float = current_level.param_range.y
-
-	for param_name in params:
-		var hbox = HBoxContainer.new()
-
-		var label = Label.new()
-		label.text = param_name
-		label.custom_minimum_size.x = 30
-
-		var slider = HSlider.new()
-		slider.min_value = param_min
-		slider.max_value = param_max
-		slider.step = 0.01
-		slider.value = params[param_name]
-		slider.custom_minimum_size.x = 160
-
-		var spin = SpinBox.new()
-		spin.min_value = param_min
-		spin.max_value = param_max
-		# Маленький step сохраняет высокую точность ручного ввода,
-		# убирает артефакты float при выводе, а стрелки по-прежнему
-		# меняют значение шагами по 0.01.
-		spin.step = PARAM_VALUE_STEP
-		spin.custom_arrow_step = 0.01
-		spin.value = params[param_name]
-		spin.custom_minimum_size.x = 95
-
-		slider.value_changed.connect(func(v):
-			spin.set_value_no_signal(v)
-			plane.update_parameter(param_name, v)
-			_update_gap_status()
-		)
-
-		spin.value_changed.connect(func(v):
-			# Ползунок не должен затирать введённое вручную точное значение:
-			# синхронизируем его без сигнала (он покажет ближайшее значение шага 0.01).
-			slider.set_value_no_signal(v)
-			plane.update_parameter(param_name, v)
-			_update_gap_status()
-		)
-
-		hbox.add_child(label)
-		hbox.add_child(slider)
-		hbox.add_child(spin)
-		parameters_panel.add_child(hbox)
+## Пересобирает UI параметров только у изменившейся функции.
+func _on_params_changed(id: String, params: Dictionary) -> void:
+	var row := _find_row(id)
+	if row == null:
+		return
+	row.set_parameters(params, current_level.param_range)
 
 func _on_collision(is_colliding: bool) -> void:
 	if is_colliding:

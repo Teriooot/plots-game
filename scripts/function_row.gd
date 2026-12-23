@@ -4,6 +4,10 @@ extends VBoxContainer
 signal formula_changed(row: FunctionRow, formula: String, color: Color)
 signal delete_requested(row: FunctionRow)
 signal domain_changed(row: FunctionRow, domain: Vector2)
+signal parameter_changed(row: FunctionRow, param_name: String, value: float)
+
+## Точность SpinBox: с нулевым step Godot выводит сырой float (0.2799999999999994).
+const PARAM_VALUE_STEP := 1e-9
 
 @onready var color_picker_button: ColorPickerButton = $Row/ColorPickerButton
 @onready var formula_input: LineEdit = $Row/FormulaInput
@@ -11,6 +15,8 @@ signal domain_changed(row: FunctionRow, domain: Vector2)
 @onready var domain_left_input: LineEdit = $DomainRow/DomainLeftInput
 @onready var domain_right_input: LineEdit = $DomainRow/DomainRightInput
 @onready var error_label: Label = $ErrorLabel
+@onready var parameters_title: Label = $ParametersTitle
+@onready var parameters_panel: VBoxContainer = $ParametersPanel
 
 var _last_formula: String = ""
 var _last_color: Color = Color.WHITE
@@ -176,3 +182,48 @@ func get_color() -> Color:
 
 func get_domain() -> Vector2:
 	return _domain
+
+## Перестраивает UI параметров этой функции. Параметры принадлежат только
+## этой строке-участку и не зависят от параметров других функций.
+func set_parameters(params: Dictionary, param_range: Vector2) -> void:
+	for child in parameters_panel.get_children():
+		parameters_panel.remove_child(child)
+		child.queue_free()
+	parameters_title.visible = not params.is_empty()
+
+	for param_name in params:
+		var hbox = HBoxContainer.new()
+
+		var label = Label.new()
+		label.text = param_name
+		label.custom_minimum_size.x = 30
+
+		var slider = HSlider.new()
+		slider.min_value = param_range.x
+		slider.max_value = param_range.y
+		slider.step = 0.01
+		slider.value = params[param_name]
+		slider.custom_minimum_size.x = 150
+
+		var spin = SpinBox.new()
+		spin.min_value = param_range.x
+		spin.max_value = param_range.y
+		spin.step = PARAM_VALUE_STEP
+		spin.custom_arrow_step = 0.01
+		spin.value = params[param_name]
+		spin.custom_minimum_size.x = 95
+
+		slider.value_changed.connect(func(v):
+			spin.set_value_no_signal(v)
+			parameter_changed.emit(self, param_name, v)
+		)
+
+		spin.value_changed.connect(func(v):
+			slider.set_value_no_signal(v)
+			parameter_changed.emit(self, param_name, v)
+		)
+
+		hbox.add_child(label)
+		hbox.add_child(slider)
+		hbox.add_child(spin)
+		parameters_panel.add_child(hbox)

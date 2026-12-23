@@ -26,7 +26,9 @@ var pan_offset: Vector2 = Vector2.ZERO
 var formulas: Dictionary = {} # { id: String }
 var expressions: Dictionary = {} # { id: Expression }
 var active_lines: Dictionary = {} # { id: Array[Line2D] }
-var active_params: Dictionary = {} # { "k": 1.0 }
+## Параметры каждой функции: { id: { "k": 1.0 } }.
+## У разных функций параметры независимы, даже если называются одинаково.
+var active_params: Dictionary = {}
 var colors: Dictionary = {} # { id: Color }
 var errors: Dictionary = {} # { id: String }
 var domains: Dictionary = {} # { id: Vector2 } — область определения по x
@@ -40,7 +42,8 @@ var _cached_x_range: Vector2 = Vector2.ZERO
 signal collision_detected(is_colliding: bool)
 signal target_reached(is_reached: bool)
 
-signal params_changed(new_params: Dictionary)
+## Набор параметров функции изменился (например, после ввода формулы).
+signal params_changed(id: String, new_params: Dictionary)
 ## Ошибка в формуле; пустое сообщение означает, что ошибки больше нет.
 signal formula_error(id: String, message: String)
 
@@ -79,7 +82,6 @@ func set_level_data(data: LevelData) -> void:
 	maze_renderer.walls = data.walls
 	maze_renderer.target_zone = data.target_zone
 	maze_renderer.queue_redraw()
-	params_changed.emit(active_params)
 	_refresh()
 
 ## Извлекает все буквенные переменные из формулы (кроме "x").
@@ -102,34 +104,31 @@ func _extract_params(formula: String) -> Dictionary:
 		found.append(token)
 	return {"params": found, "error": ""}
 
-## Пересобирает список параметров по всем формулам, сохраняя значения.
-## [br] Возвращает true, если набор параметров изменился.
-func _rebuild_params() -> bool:
-	var names: Array[String] = []
-	for id in formulas:
+## Пересобирает параметры одной функции по её формуле, сохраняя значения
+## одноимённых параметров. Возвращает true, если набор имён изменился.
+func _rebuild_params_for(id: String) -> bool:
+	var old_params: Dictionary = active_params.get(id, {})
+	var new_params := {}
+	if formulas.has(id):
 		var result := _extract_params(formulas[id])
-		if result["error"] != "":
-			continue
-		for p in result["params"]:
-			if not names.has(p):
-				names.append(p)
+		if result["error"] == "":
+			for p in result["params"]:
+				new_params[p] = old_params.get(p, 1.0)
 
-	var changed := names.size() != active_params.size()
+	var changed := new_params.size() != old_params.size()
 	if not changed:
-		for p in names:
-			if not active_params.has(p):
+		for p in new_params:
+			if not old_params.has(p):
 				changed = true
 				break
 
-	var new_params := {}
-	for p in names:
-		new_params[p] = active_params.get(p, 1.0)
-	active_params = new_params
+	active_params[id] = new_params
 	return changed
 
-func _param_names() -> Array:
+func _param_names(id: String) -> Array:
 	var names: Array = ["x"]
-	names.append_array(active_params.keys())
+	var params: Dictionary = active_params.get(id, {})
+	names.append_array(params.keys())
 	return names
 
 func _report_error(id: String, message: String) -> void:
@@ -152,9 +151,9 @@ func _execute_silent(expr: Expression, args: Array) -> Variant:
 
 ## Проверяет, что выражение можно вычислить и оно даёт число.
 ## [br] Возвращает текст ошибки или пустую строку.
-func _validate_expression(expr: Expression) -> String:
+func _validate_expression(expr: Expression, id: String) -> String:
 	var args: Array = [0.0]
-	for p in active_params.values():
+	for p in active_params.get(id, {}).values():
 		args.append(p)
 
 	var first_error := ""
@@ -185,27 +184,26 @@ func add_function(id: String, formula: String, color: Color, domain: Vector2 = F
 	formula = formula.strip_edges()
 	if formula.is_empty():
 		_clear_function(id)
-		_update_all_graphs()
 		return
 
 	formulas[id] = formula
 	colors[id] = color
 	domains[id] = domain
 
+	var had_params := active_params.has(id)
 	var result := _extract_params(formula)
 	if result["error"] != "":
 		_fail_expression(id, result["error"])
-		if _rebuild_params():
-			_reparse_all()
-			params_changed.emit(active_params)
+		var invalid_changed := _rebuild_params_for(id)
+		if invalid_changed or not had_params:
+			params_changed.emit(id, active_params[id].duplicate())
 		_update_all_graphs()
 		return
 
-	if _rebuild_params():
-		_reparse_all()
-		params_changed.emit(active_params)
-	else:
-		_reparse(id)
+	var params_changed_flag := _rebuild_params_for(id)
+	_reparse(id)
+	if params_changed_flag or not had_params:
+		params_changed.emit(id, active_params[id].duplicate())
 
 	for line in active_lines.get(id, []):
 		line.default_color = color
@@ -218,9 +216,9 @@ func _clear_function(id: String) -> void:
 	math_polylines.erase(id)
 	_set_polylines(id, [])
 	_report_error(id, "")
-	if _rebuild_params():
-		_reparse_all()
-		params_changed.emit(active_params)
+	if active_params.has(id):
+		active_params.erase(id)
+		params_changed.emit(id, {})
 	_update_all_graphs()
 
 ## Создаёт/обновляет Line2D-сегменты для функции.
@@ -262,11 +260,11 @@ func _reparse(id: String) -> bool:
 		return false
 
 	var expr := Expression.new()
-	if expr.parse(formulas[id], _param_names()) != OK:
+	if expr.parse(formulas[id], _param_names(id)) != OK:
 		_fail_expression(id, expr.get_error_text())
 		return false
 
-	var validation_error := _validate_expression(expr)
+	var validation_error := _validate_expression(expr, id)
 	if not validation_error.is_empty():
 		_fail_expression(id, validation_error)
 		return false
@@ -274,12 +272,6 @@ func _reparse(id: String) -> bool:
 	expressions[id] = expr
 	_report_error(id, "")
 	return true
-
-## Перепарсивает все выражения.
-## [br] Нужно, так как имеет значение порядок параметров.
-func _reparse_all() -> void:
-	for id in formulas.keys():
-		_reparse(id)
 
 func remove_function(id: String) -> void:
 	if active_lines.has(id):
@@ -292,13 +284,13 @@ func remove_function(id: String) -> void:
 	errors.erase(id)
 	math_polylines.erase(id)
 	domains.erase(id)
-	if _rebuild_params():
-		_reparse_all()
-		params_changed.emit(active_params)
+	active_params.erase(id)
 	_update_all_graphs()
 
-func update_parameter(param_name: String, value: float) -> void:
-	active_params[param_name] = value
+## Меняет значение параметра конкретной функции.
+func update_parameter(id: String, param_name: String, value: float) -> void:
+	if active_params.has(id):
+		active_params[id][param_name] = value
 	_update_all_graphs()
 
 ## Вычисляет значение функции id в точке x.
@@ -308,7 +300,7 @@ func evaluate_function_at(id: String, x: float) -> float:
 		return NAN
 	var expr: Expression = expressions[id]
 	var args: Array = [x]
-	for p in active_params.values():
+	for p in active_params.get(id, {}).values():
 		args.append(p)
 	var value: Variant = _execute_silent(expr, args)
 	if expr.has_execute_failed():
@@ -353,7 +345,7 @@ func _update_all_graphs() -> void:
 		var execute_error := ""
 
 		var args: Array = [0.0]
-		for p in active_params.values():
+		for p in active_params.get(id, {}).values():
 			args.append(p)
 
 		var domain := _get_domain(id)

@@ -44,11 +44,13 @@ autowrap_mode = 3
 layout_mode = 2
 autowrap_mode = 3
 
-[node name="FunctionList" type="VBoxContainer" parent="UI/ScrollContainer/VBoxContainer" unique_id=119776514]
+[node name="SectionsTitle" type="Label" parent="UI/ScrollContainer/VBoxContainer" unique_id=119776513]
 layout_mode = 2
+text = "Участки графика функций"
 
-[node name="ParametersPanel" type="VBoxContainer" parent="UI/ScrollContainer/VBoxContainer" unique_id=1389895972]
+[node name="FunctionTabContainer" type="TabContainer" parent="UI/ScrollContainer/VBoxContainer" unique_id=119776515]
 layout_mode = 2
+size_flags_horizontal = 3
 
 [node name="AddFunctionButton" type="Button" parent="UI/ScrollContainer/VBoxContainer" unique_id=1055734722]
 layout_mode = 2

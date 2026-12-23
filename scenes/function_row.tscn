@@ -64,3 +64,11 @@ visible = false
 modulate = Color(1, 0.4, 0.4, 1)
 layout_mode = 2
 autowrap_mode = 3
+
+[node name="ParametersTitle" type="Label" parent="." unique_id=2027312429]
+visible = false
+layout_mode = 2
+text = "Параметры:"
+
+[node name="ParametersPanel" type="VBoxContainer" parent="." unique_id=2027312430]
+layout_mode = 2
