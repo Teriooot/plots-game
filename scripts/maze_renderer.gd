@@ -9,7 +9,6 @@ func setup(data: LevelData) -> void:
 	queue_redraw()
 
 func _draw() -> void:
-	# ПЕРЕСМОТРЕТЬ
 	var plane = get_parent()
 	
 	# Рисуем стены

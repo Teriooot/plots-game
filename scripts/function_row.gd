@@ -53,7 +53,6 @@ func configure(formula: String, color: Color, editable: bool = true, domain: Vec
 
 	formula_input.editable = editable
 	formula_input.clear_button_enabled = editable
-	color_picker_button.disabled = not editable
 	delete_button.visible = editable
 
 	domain_left_input.editable = not chain_mode
